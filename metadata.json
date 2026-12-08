@@ -1,6 +1,0 @@
-{
-  "name": "Cadence",
-  "description": "An ADHD-focused, distraction-free reading studio with flexible chunking, zero-layout-shift word pacing, and customizable keybindings.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
