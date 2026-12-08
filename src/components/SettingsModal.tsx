@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react';
 import { AlertCircle, Minus, Plus, RotateCcw, X } from 'lucide-react';
 import {
   DEFAULT_KEYBINDINGS,
+  DIM_INTENSITY_MAX,
+  DIM_INTENSITY_MIN,
+  DIM_INTENSITY_STEP,
   WPM_MAX,
   WPM_MIN,
   WPM_STEP,
@@ -33,6 +36,7 @@ const DISPLAY_MODE_OPTIONS: Array<{ value: DisplayMode; label: string }> = [
   { value: '1-sentence', label: '1 Sentence' },
   { value: '3-sentences', label: '3 Sentences' },
   { value: '1-paragraph', label: '1 Paragraph' },
+  { value: 'full-page', label: 'Full Page' },
 ];
 
 const FONT_SIZE_OPTIONS: Array<{ value: FontSize; label: string }> = [
@@ -194,6 +198,7 @@ export function SettingsModal({
   };
 
   const isOneWordMode = settings.displayMode === '1-word';
+  const isFullPageMode = settings.displayMode === 'full-page';
 
   return (
     <div
@@ -263,22 +268,125 @@ export function SettingsModal({
                   Keep on One Line
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
-                  Flow text along a single line with no line breaks so your eyes stay anchored.
+                  {isFullPageMode
+                    ? 'Unavailable in Full Page mode, which displays multiple lines at once.'
+                    : 'Flow text along a single line with no line breaks so your eyes stay anchored.'}
                 </p>
               </div>
               <button
                 type="button"
                 role="switch"
-                aria-checked={settings.singleLineMode}
+                aria-checked={isFullPageMode ? false : settings.singleLineMode}
+                disabled={isFullPageMode}
                 onClick={() => onUpdateSettings({ singleLineMode: !settings.singleLineMode })}
-                className={`relative inline-flex items-center h-7 w-12 shrink-0 rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                  settings.singleLineMode ? 'bg-[var(--accent)]' : 'bg-[var(--bg-control)]'
+                className={`relative inline-flex items-center h-7 w-12 shrink-0 rounded-full transition-colors disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  !isFullPageMode && settings.singleLineMode
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-[var(--bg-control)]'
                 }`}
               >
                 <span className="sr-only">Toggle Keep on One Line</span>
                 <span
                   className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
-                    settings.singleLineMode ? 'translate-x-6' : 'translate-x-1'
+                    !isFullPageMode && settings.singleLineMode ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Full Page Dim Surrounding Lines + Intensity */}
+            <div className="rounded-xl bg-[var(--bg-subtle)]/75 border border-[var(--border-hairline)] p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Dim Surrounding Lines
+                  </div>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Softly veil text above and below the active line in Full Page mode while letting
+                    you look around freely.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.dimSurroundingLines}
+                  onClick={() =>
+                    onUpdateSettings({ dimSurroundingLines: !settings.dimSurroundingLines })
+                  }
+                  className={`relative inline-flex items-center h-7 w-12 shrink-0 rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                    settings.dimSurroundingLines ? 'bg-[var(--accent)]' : 'bg-[var(--bg-control)]'
+                  }`}
+                >
+                  <span className="sr-only">Toggle Dim Surrounding Lines</span>
+                  <span
+                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                      settings.dimSurroundingLines ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div
+                className={`space-y-1.5 transition-opacity ${
+                  settings.dimSurroundingLines ? 'opacity-100' : 'opacity-45 pointer-events-none'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <label
+                    htmlFor="dim-intensity-slider"
+                    className="text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Dim Intensity
+                  </label>
+                  <span className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                    {settings.dimIntensity}%
+                  </span>
+                </div>
+                <input
+                  id="dim-intensity-slider"
+                  type="range"
+                  min={DIM_INTENSITY_MIN}
+                  max={DIM_INTENSITY_MAX}
+                  step={DIM_INTENSITY_STEP}
+                  value={settings.dimIntensity}
+                  disabled={!settings.dimSurroundingLines}
+                  onChange={(event) =>
+                    onUpdateSettings({ dimIntensity: Number.parseInt(event.target.value, 10) })
+                  }
+                  className="w-full accent-[var(--accent)] h-2 cursor-pointer"
+                />
+                <div className="flex justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <span>{DIM_INTENSITY_MIN}% (Clear)</span>
+                  <span>{DIM_INTENSITY_MAX}% (Deep focus)</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 pt-1">
+              <div>
+                <div className="text-sm font-medium text-[var(--text-primary)]">
+                  Show Linked Figures
+                </div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Display a companion preview card when the active passage references a figure or
+                  image.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.showLinkedFigures}
+                onClick={() =>
+                  onUpdateSettings({ showLinkedFigures: !settings.showLinkedFigures })
+                }
+                className={`relative inline-flex items-center h-7 w-12 shrink-0 rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  settings.showLinkedFigures ? 'bg-[var(--accent)]' : 'bg-[var(--bg-control)]'
+                }`}
+              >
+                <span className="sr-only">Toggle Show Linked Figures</span>
+                <span
+                  className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                    settings.showLinkedFigures ? 'translate-x-6' : 'translate-x-1'
                   }`}
                 />
               </button>

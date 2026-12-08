@@ -8,37 +8,74 @@ import {
   WPM_MAX,
   WPM_MIN,
   WPM_STEP,
+  type DocumentFigure,
   type DocumentFormat,
   type ReaderSettings,
   type StoredDocument,
 } from './types/reader';
-import { buildChunks, getActiveChunk } from './utils/chunker';
+import {
+  getNextChunkWordIndex,
+  getPrevChunkWordIndex,
+  resolveActiveChunk,
+} from './utils/chunker';
 import { readerStorage } from './utils/storage';
 import { tokenizeDocument } from './utils/tokenizer';
 
 type AppView = 'input' | 'reader';
 
+function createDocumentId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `doc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function App() {
   const [settings, setSettings] = useState<ReaderSettings>(() => readerStorage.loadSettings());
-  const [savedDocument, setSavedDocument] = useState<StoredDocument | null>(() =>
-    readerStorage.loadDocument()
-  );
+  const [savedDocument, setSavedDocument] = useState<StoredDocument | null>(null);
   const [currentWordIndex, setCurrentWordIndex] = useState<number>(() =>
     readerStorage.loadWordIndex()
   );
 
-  const [draftTitle, setDraftTitle] = useState<string>(() => savedDocument?.title ?? '');
-  const [draftContent, setDraftContent] = useState<string>(() => savedDocument?.content ?? '');
-  const [draftFormat, setDraftFormat] = useState<DocumentFormat>(
-    () => savedDocument?.format ?? 'markdown'
-  );
+  const [draftTitle, setDraftTitle] = useState<string>('');
+  const [draftContent, setDraftContent] = useState<string>('');
+  const [draftFormat, setDraftFormat] = useState<DocumentFormat>('markdown');
 
   const [view, setView] = useState<AppView>('input');
   const [isPlaying, setIsPlaying] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isFigureLightboxOpen, setIsFigureLightboxOpen] = useState(false);
 
   const currentWordIndexRef = useRef(currentWordIndex);
   currentWordIndexRef.current = currentWordIndex;
+
+  const hasEditedDraftRef = useRef(false);
+
+  // Hydrate active document payload asynchronously from IndexedDB
+  useEffect(() => {
+    let active = true;
+
+    readerStorage
+      .loadDocument()
+      .then((doc) => {
+        if (!active || !doc) {
+          return;
+        }
+        setSavedDocument(doc);
+        if (!hasEditedDraftRef.current) {
+          setDraftTitle(doc.title);
+          setDraftContent(doc.content);
+          setDraftFormat(doc.format);
+        }
+      })
+      .catch(() => {
+        // Ignore IndexedDB hydration errors gracefully
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Apply selected theme to document root for CSS custom properties and Tailwind dark variant
   useEffect(() => {
@@ -68,27 +105,51 @@ export default function App() {
     };
   }, []);
 
-  // Parse active saved document ONCE into the canonical flat WordToken array
-  const tokens = useMemo(() => {
-    if (!savedDocument) {
-      return [];
-    }
-    return tokenizeDocument(savedDocument.content, savedDocument.format);
-  }, [savedDocument]);
-
-  // Derive chunk boundaries and active chunk purely from tokens + displayMode + currentWordIndex
-  const chunks = useMemo(
-    () => buildChunks(tokens, settings.displayMode),
-    [tokens, settings.displayMode]
-  );
+  const tokens = savedDocument?.tokens ?? [];
 
   const safeWordIndex =
     tokens.length > 0 ? Math.min(Math.max(0, currentWordIndex), tokens.length - 1) : 0;
 
+  // Lazily resolve only the active chunk window around safeWordIndex (zero full-doc chunk allocation)
   const activeChunk = useMemo(
-    () => getActiveChunk(tokens, chunks, safeWordIndex),
-    [tokens, chunks, safeWordIndex]
+    () =>
+      savedDocument ? resolveActiveChunk(savedDocument, settings.displayMode, safeWordIndex) : null,
+    [savedDocument, settings.displayMode, safeWordIndex]
   );
+
+  // Map each document figure ID to its first referenced token index for instant gallery jumps
+  const figureFirstTokenIndex = useMemo<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
+    if (!savedDocument || Object.keys(savedDocument.figures).length === 0) {
+      return map;
+    }
+
+    for (const token of savedDocument.tokens) {
+      if (!token.figureIds) {
+        continue;
+      }
+      for (const figId of token.figureIds) {
+        if (map[figId] === undefined) {
+          map[figId] = token.index;
+        }
+      }
+    }
+
+    for (const [paragraphKey, figIds] of Object.entries(savedDocument.paragraphFigureIds)) {
+      const pIdx = Number.parseInt(paragraphKey, 10);
+      const startWord = savedDocument.paragraphStarts[pIdx];
+      if (startWord === undefined) {
+        continue;
+      }
+      for (const figId of figIds) {
+        if (map[figId] === undefined) {
+          map[figId] = startWord;
+        }
+      }
+    }
+
+    return map;
+  }, [savedDocument]);
 
   const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
     setSettings((previous) => {
@@ -106,6 +167,7 @@ export default function App() {
 
   const handleDraftChange = useCallback(
     (title: string, content: string, format: DocumentFormat) => {
+      hasEditedDraftRef.current = true;
       setDraftTitle(title);
       setDraftContent(content);
       setDraftFormat(format);
@@ -114,21 +176,35 @@ export default function App() {
   );
 
   const handleStartReading = useCallback(
-    (title: string, content: string, format: DocumentFormat) => {
-      const parsedTokens = tokenizeDocument(content, format);
-      if (parsedTokens.length === 0) {
+    (
+      title: string,
+      content: string,
+      format: DocumentFormat,
+      figures?: Record<string, DocumentFigure>
+    ) => {
+      const tokenized = tokenizeDocument(content, format, figures);
+      if (tokenized.tokens.length === 0) {
         return;
       }
 
       const nextDoc: StoredDocument = {
+        id: createDocumentId(),
         title: title.trim() || 'Pasted Text',
         content,
         format,
+        tokens: tokenized.tokens,
+        sentenceStarts: tokenized.sentenceStarts,
+        paragraphStarts: tokenized.paragraphStarts,
+        paragraphFigureIds: tokenized.paragraphFigureIds,
+        figures: tokenized.figures,
         updatedAt: Date.now(),
       };
 
-      readerStorage.saveDocument(nextDoc);
+      hasEditedDraftRef.current = true;
       readerStorage.saveWordIndexImmediate(0);
+      void readerStorage.saveDocument(nextDoc).catch(() => {
+        // Ignore IndexedDB persistence failures without interrupting reading
+      });
 
       setSavedDocument(nextDoc);
       setCurrentWordIndex(0);
@@ -202,30 +278,28 @@ export default function App() {
   ]);
 
   const handleNextChunk = useCallback(() => {
-    if (!activeChunk) {
+    if (!savedDocument) {
       return;
     }
-    const nextChunkIdx = activeChunk.chunkIndex + 1;
-    if (nextChunkIdx >= chunks.length) {
+    const nextWordIdx = getNextChunkWordIndex(savedDocument, settings.displayMode, safeWordIndex);
+    if (nextWordIdx === null) {
       return;
     }
-    const nextWordIdx = chunks[nextChunkIdx].startWordIndex;
     setCurrentWordIndex(nextWordIdx);
     readerStorage.saveWordIndexImmediate(nextWordIdx);
-  }, [activeChunk, chunks]);
+  }, [savedDocument, settings.displayMode, safeWordIndex]);
 
   const handlePrevChunk = useCallback(() => {
-    if (!activeChunk) {
+    if (!savedDocument) {
       return;
     }
-    const prevChunkIdx = activeChunk.chunkIndex - 1;
-    if (prevChunkIdx < 0) {
+    const prevWordIdx = getPrevChunkWordIndex(savedDocument, settings.displayMode, safeWordIndex);
+    if (prevWordIdx === null) {
       return;
     }
-    const prevWordIdx = chunks[prevChunkIdx].startWordIndex;
     setCurrentWordIndex(prevWordIdx);
     readerStorage.saveWordIndexImmediate(prevWordIdx);
-  }, [activeChunk, chunks]);
+  }, [savedDocument, settings.displayMode, safeWordIndex]);
 
   const handleSelectWord = useCallback((wordIndex: number) => {
     setCurrentWordIndex(wordIndex);
@@ -262,6 +336,39 @@ export default function App() {
     setView('input');
   }, []);
 
+  const handleUpdateFigure = useCallback(
+    (figureId: string, patch: Partial<Pick<DocumentFigure, 'rotation' | 'hidden'>>) => {
+      setSavedDocument((previous) => {
+        if (!previous || !previous.figures[figureId]) {
+          return previous;
+        }
+        const updatedFigure: DocumentFigure = {
+          ...previous.figures[figureId],
+          ...patch,
+        };
+        if (!updatedFigure.rotation) {
+          delete updatedFigure.rotation;
+        }
+        if (!updatedFigure.hidden) {
+          delete updatedFigure.hidden;
+        }
+        const nextDoc: StoredDocument = {
+          ...previous,
+          figures: {
+            ...previous.figures,
+            [figureId]: updatedFigure,
+          },
+          updatedAt: Date.now(),
+        };
+        void readerStorage.saveDocument(nextDoc).catch(() => {
+          // Ignore IndexedDB persistence errors without interrupting reading
+        });
+        return nextDoc;
+      });
+    },
+    []
+  );
+
   // Intentional Phase 3 TTS stub prop (wired to disabled TTS button in ReaderView)
   const handleSpeakChunk = useCallback((_text: string) => {}, []);
 
@@ -278,7 +385,7 @@ export default function App() {
   });
 
   useKeybindings({
-    enabled: view === 'reader' && !isSettingsOpen,
+    enabled: view === 'reader' && !isSettingsOpen && !isFigureLightboxOpen,
     keybindings: settings.keybindings,
     handlers: {
       playPause: handleTogglePlay,
@@ -292,20 +399,28 @@ export default function App() {
 
   return (
     <>
-      {view === 'reader' && activeChunk ? (
+      {view === 'reader' && activeChunk && savedDocument ? (
         <ReaderView
+          documentId={savedDocument.id}
           activeChunk={activeChunk}
           currentWordIndex={safeWordIndex}
+          figures={savedDocument.figures}
+          paragraphFigureIds={savedDocument.paragraphFigureIds}
+          figureFirstTokenIndex={figureFirstTokenIndex}
           isPlaying={isPlaying}
           settings={settings}
           onTogglePlay={handleTogglePlay}
+          onPause={handlePause}
           onNextChunk={handleNextChunk}
           onPrevChunk={handlePrevChunk}
           onSelectWord={handleSelectWord}
           onIncreaseSpeed={handleIncreaseSpeed}
           onDecreaseSpeed={handleDecreaseSpeed}
+          onUpdateSettings={updateSettings}
+          onUpdateFigure={handleUpdateFigure}
           onExit={handleExitToText}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          onLightboxOpenChange={setIsFigureLightboxOpen}
           onSpeakChunk={handleSpeakChunk}
         />
       ) : (

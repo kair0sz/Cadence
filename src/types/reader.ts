@@ -9,6 +9,7 @@ export interface WordToken {
   isItalic: boolean;
   isCode: boolean;
   endsSentence: boolean;
+  figureIds?: string[];
 }
 
 export type DisplayMode =
@@ -16,7 +17,10 @@ export type DisplayMode =
   | '3-words'
   | '1-sentence'
   | '3-sentences'
-  | '1-paragraph';
+  | '1-paragraph'
+  | 'full-page';
+
+export type FigureRotation = 0 | 90 | 180 | 270;
 
 export type FontSize = 'small' | 'medium' | 'large';
 
@@ -37,6 +41,9 @@ export type Keybindings = Record<KeybindingAction, string>;
 export interface ReaderSettings {
   displayMode: DisplayMode;
   singleLineMode: boolean;
+  dimSurroundingLines: boolean;
+  dimIntensity: number;
+  showLinkedFigures: boolean;
   pacerEnabled: boolean;
   keepHighlightOffOnPlay: boolean;
   autoAdvance: boolean;
@@ -47,10 +54,38 @@ export interface ReaderSettings {
   keybindings: Keybindings;
 }
 
-export interface StoredDocument {
+export interface DocumentFigure {
+  id: string;
+  label: string;
+  caption: string;
+  imageDataUrlOrBlob: string | Blob;
+  rotation?: FigureRotation;
+  hidden?: boolean;
+}
+
+export interface PdfPageCutoff {
+  topCutoffRatio?: number;
+  bottomCutoffRatio?: number;
+}
+
+export type PdfPageCutoffsMap = Record<number, PdfPageCutoff>;
+
+export interface DocumentBoundaries {
+  sentenceStarts: number[];
+  paragraphStarts: number[];
+}
+
+export interface TokenizedDocument extends DocumentBoundaries {
+  tokens: WordToken[];
+  paragraphFigureIds: Record<number, string[]>;
+}
+
+export interface StoredDocument extends TokenizedDocument {
+  id: string;
   title: string;
   content: string;
   format: DocumentFormat;
+  figures: Record<string, DocumentFigure>;
   updatedAt: number;
 }
 
@@ -71,6 +106,10 @@ export const WPM_MIN = 100;
 export const WPM_MAX = 600;
 export const WPM_STEP = 25;
 
+export const DIM_INTENSITY_MIN = 0;
+export const DIM_INTENSITY_MAX = 85;
+export const DIM_INTENSITY_STEP = 5;
+
 export const DEFAULT_KEYBINDINGS: Keybindings = {
   playPause: 'Space',
   nextChunk: 'ArrowRight',
@@ -83,6 +122,9 @@ export const DEFAULT_KEYBINDINGS: Keybindings = {
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   displayMode: '1-sentence',
   singleLineMode: true,
+  dimSurroundingLines: true,
+  dimIntensity: 55,
+  showLinkedFigures: true,
   pacerEnabled: true,
   keepHighlightOffOnPlay: false,
   autoAdvance: true,

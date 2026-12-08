@@ -3,13 +3,41 @@ import {
   AlertCircle,
   ArrowRight,
   BookOpen,
+  Crop,
   FileText,
   RotateCcw,
   SlidersHorizontal,
   Upload,
+  X,
 } from 'lucide-react';
-import { getAcceptAttribute, parseUploadedFile } from '../parsers';
-import type { DocumentFormat, StoredDocument } from '../types/reader';
+import {
+  getAcceptAttribute,
+  inspectPdfMetadata,
+  isPdfFile,
+  parseUploadedFile,
+  type PdfFigureRegion,
+  type PdfParseOptions,
+} from '../parsers';
+import type {
+  DocumentFigure,
+  DocumentFormat,
+  PdfPageCutoffsMap,
+  StoredDocument,
+} from '../types/reader';
+import { PdfCropModal, type PdfCropResult } from './PdfCropModal';
+
+interface StagedPdf {
+  file: File;
+  title: string;
+  pageCount: number;
+  stripBackMatter: boolean;
+  autoStripMargins: boolean;
+  topCutoffRatio?: number;
+  bottomCutoffRatio?: number;
+  pageCutoffs: PdfPageCutoffsMap;
+  excludedPages: number[];
+  figureRegions: PdfFigureRegion[];
+}
 
 interface InputViewProps {
   draftTitle: string;
@@ -20,7 +48,12 @@ interface InputViewProps {
   savedTotalWords: number;
   wpm: number;
   onDraftChange: (title: string, content: string, format: DocumentFormat) => void;
-  onStartReading: (title: string, content: string, format: DocumentFormat) => void;
+  onStartReading: (
+    title: string,
+    content: string,
+    format: DocumentFormat,
+    figures?: Record<string, DocumentFigure>
+  ) => void;
   onResumeReading: () => void;
   onOpenSettings: () => void;
 }
@@ -61,6 +94,9 @@ export function InputView({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isParsingFile, setIsParsingFile] = useState(false);
+  const [stagedPdf, setStagedPdf] = useState<StagedPdf | null>(null);
+  const [isCropModalOpen, setIsCropModalOpen] = useState(false);
+  const [isImportingPdf, setIsImportingPdf] = useState(false);
 
   const wordCount = countWords(draftContent);
   const estimatedMinutes = Math.max(1, Math.round(wordCount / Math.max(100, wpm)));
@@ -76,17 +112,84 @@ export function InputView({
     setUploadError(null);
     setIsParsingFile(true);
     try {
-      const parsed = await parseUploadedFile(file);
-      onDraftChange(parsed.title, parsed.content, parsed.format);
+      if (isPdfFile(file)) {
+        const meta = await inspectPdfMetadata(file);
+        setStagedPdf({
+          file,
+          title: meta.title,
+          pageCount: meta.pageCount,
+          stripBackMatter: true,
+          autoStripMargins: true,
+          pageCutoffs: {},
+          excludedPages: [],
+          figureRegions: [],
+        });
+        setIsCropModalOpen(false);
+      } else {
+        const parsed = await parseUploadedFile(file);
+        setStagedPdf(null);
+        onDraftChange(parsed.title, parsed.content, parsed.format);
+      }
     } catch (error) {
       const message =
         error instanceof Error
           ? error.message
-          : 'Could not read that file. Please try a .txt or .md file.';
+          : 'Could not read that file. Please try a .txt, .md, or .pdf file.';
       setUploadError(message);
     } finally {
       setIsParsingFile(false);
     }
+  };
+
+  const handleImportStagedPdf = async () => {
+    if (!stagedPdf || isImportingPdf) {
+      return;
+    }
+
+    setUploadError(null);
+    setIsImportingPdf(true);
+
+    const options: PdfParseOptions = {
+      stripBackMatter: stagedPdf.stripBackMatter,
+      autoStripMargins: stagedPdf.autoStripMargins,
+      topCutoffRatio: stagedPdf.topCutoffRatio,
+      bottomCutoffRatio: stagedPdf.bottomCutoffRatio,
+      pageCutoffs: stagedPdf.pageCutoffs,
+      excludedPages: stagedPdf.excludedPages,
+      figureRegions: stagedPdf.figureRegions,
+    };
+
+    try {
+      const parsed = await parseUploadedFile(stagedPdf.file, options);
+      onDraftChange(parsed.title, parsed.content, parsed.format);
+      setStagedPdf(null);
+      setIsCropModalOpen(false);
+      onStartReading(parsed.title, parsed.content, parsed.format, parsed.figures);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Could not import that PDF file. Please check the file and try again.';
+      setUploadError(message);
+    } finally {
+      setIsImportingPdf(false);
+    }
+  };
+
+  const handleSaveCropResult = (result: PdfCropResult) => {
+    setStagedPdf((prev) =>
+      prev
+        ? {
+            ...prev,
+            topCutoffRatio: result.topCutoffRatio,
+            bottomCutoffRatio: result.bottomCutoffRatio,
+            pageCutoffs: result.pageCutoffs,
+            excludedPages: result.excludedPages,
+            figureRegions: result.figureRegions,
+          }
+        : null
+    );
+    setIsCropModalOpen(false);
   };
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -142,6 +245,21 @@ export function InputView({
     onDraftChange('Reading Without Friction', SAMPLE_MARKDOWN, 'markdown');
   };
 
+  const hasGlobalPdfMargins =
+    stagedPdf !== null &&
+    (stagedPdf.topCutoffRatio !== undefined || stagedPdf.bottomCutoffRatio !== undefined);
+
+  const customPageCutoffCount = stagedPdf ? Object.keys(stagedPdf.pageCutoffs).length : 0;
+  const excludedPageCount = stagedPdf?.excludedPages.length ?? 0;
+  const stagedFigureCount = stagedPdf?.figureRegions.length ?? 0;
+  const stagedHiddenFigureCount =
+    stagedPdf?.figureRegions.filter((fig) => fig.hidden).length ?? 0;
+  const hasCropOrFigures =
+    hasGlobalPdfMargins ||
+    customPageCutoffCount > 0 ||
+    excludedPageCount > 0 ||
+    stagedFigureCount > 0;
+
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Clean single-row header */}
@@ -172,8 +290,8 @@ export function InputView({
             Read one focused piece at a time.
           </h1>
           <p className="text-base text-[var(--text-secondary)] leading-relaxed max-w-2xl">
-            Paste any article, notes, or Markdown below—or upload a file—to step through it cleanly
-            with a steady visual pacer.
+            Paste any article, notes, or Markdown below—or upload a .txt, .md, or academic .pdf
+            paper—to step through it cleanly with a steady visual pacer.
           </p>
         </div>
 
@@ -206,6 +324,178 @@ export function InputView({
               <RotateCcw className="w-4 h-4" aria-hidden="true" />
               <span>Resume Reading</span>
             </button>
+          </section>
+        )}
+
+        {/* Two-step staged PDF panel */}
+        {stagedPdf && (
+          <section
+            aria-label="Staged PDF import options"
+            className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] p-5 sm:p-6 space-y-5"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <FileText className="w-4 h-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                  <span className="truncate">{stagedPdf.file.name}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-muted)] tabular-nums">
+                  <span>
+                    {stagedPdf.pageCount} {stagedPdf.pageCount === 1 ? 'page' : 'pages'}
+                  </span>
+                  {(hasGlobalPdfMargins || customPageCutoffCount > 0 || stagedFigureCount > 0) && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-medium text-[var(--accent)]">
+                        {[
+                          hasGlobalPdfMargins
+                            ? 'Custom margins'
+                            : customPageCutoffCount > 0
+                              ? `${customPageCutoffCount} custom ${customPageCutoffCount === 1 ? 'page' : 'pages'}`
+                              : null,
+                          stagedFigureCount > 0
+                            ? `${stagedFigureCount} ${stagedFigureCount === 1 ? 'figure' : 'figures'}${
+                                stagedHiddenFigureCount > 0
+                                  ? ` (${stagedHiddenFigureCount} hidden)`
+                                  : ''
+                              }`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    </>
+                  )}
+                  {excludedPageCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-medium text-[var(--danger)]">
+                        {excludedPageCount} {excludedPageCount === 1 ? 'page' : 'pages'} excluded
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setStagedPdf(null);
+                  setIsCropModalOpen(false);
+                }}
+                disabled={isImportingPdf}
+                aria-label="Dismiss staged PDF"
+                className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] -mt-1 -mr-1 rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors shrink-0 disabled:opacity-40"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 pt-1 border-t border-[var(--border-hairline)]">
+              <div className="flex items-center justify-between gap-4 pt-3">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Strip References &amp; Back-Matter
+                  </div>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Stop at trailing References, Bibliography, Acknowledgements, Funding, or
+                    Supplementary sections.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={stagedPdf.stripBackMatter}
+                  disabled={isImportingPdf}
+                  onClick={() =>
+                    setStagedPdf((prev) =>
+                      prev ? { ...prev, stripBackMatter: !prev.stripBackMatter } : null
+                    )
+                  }
+                  className={`relative inline-flex items-center h-7 w-12 shrink-0 rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                    stagedPdf.stripBackMatter ? 'bg-[var(--accent)]' : 'bg-[var(--bg-control)]'
+                  }`}
+                >
+                  <span className="sr-only">Toggle Strip References and Back-Matter</span>
+                  <span
+                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                      stagedPdf.stripBackMatter ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Auto-Strip Headers &amp; Footers
+                  </div>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    {hasGlobalPdfMargins
+                      ? `Custom cutoffs active (Header ${Math.round((stagedPdf.topCutoffRatio ?? 0) * 100)}% · Footer ${Math.round((stagedPdf.bottomCutoffRatio ?? 1) * 100)}%).`
+                      : customPageCutoffCount > 0
+                        ? `Per-page cutoffs active on ${customPageCutoffCount} ${customPageCutoffCount === 1 ? 'page' : 'pages'}; auto-strip applies to remaining pages.`
+                        : 'Exclude top and bottom ~8% page margins and standalone page numbers.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hasGlobalPdfMargins ? true : stagedPdf.autoStripMargins}
+                  disabled={isImportingPdf || hasGlobalPdfMargins}
+                  onClick={() =>
+                    setStagedPdf((prev) =>
+                      prev ? { ...prev, autoStripMargins: !prev.autoStripMargins } : null
+                    )
+                  }
+                  className={`relative inline-flex items-center h-7 w-12 shrink-0 rounded-full transition-colors disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                    hasGlobalPdfMargins || stagedPdf.autoStripMargins
+                      ? 'bg-[var(--accent)]'
+                      : 'bg-[var(--bg-control)]'
+                  }`}
+                >
+                  <span className="sr-only">Toggle Auto-Strip Headers and Footers</span>
+                  <span
+                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                      hasGlobalPdfMargins || stagedPdf.autoStripMargins
+                        ? 'translate-x-6'
+                        : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
+              <button
+                type="button"
+                onClick={() => setIsCropModalOpen(true)}
+                disabled={isImportingPdf}
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-control)] text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
+                <Crop className="w-4 h-4" aria-hidden="true" />
+                <span>Crop / Inspect Pages</span>
+                {hasCropOrFigures && (
+                  <span className="ml-0.5 text-xs font-semibold text-[var(--accent)] tabular-nums">
+                    (
+                    {(hasGlobalPdfMargins ? 1 : customPageCutoffCount) +
+                      stagedFigureCount +
+                      excludedPageCount}
+                    )
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleImportStagedPdf}
+                disabled={isImportingPdf}
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2.5 rounded-xl text-sm font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] transition-colors whitespace-nowrap shrink-0 disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
+                <span>{isImportingPdf ? 'Importing PDF…' : 'Import & Start Reading'}</span>
+                {!isImportingPdf && <ArrowRight className="w-4 h-4" aria-hidden="true" />}
+              </button>
+            </div>
           </section>
         )}
 
@@ -255,7 +545,7 @@ export function InputView({
               id="reading-source-input"
               value={draftContent}
               onChange={handleTextareaChange}
-              placeholder="Paste text or Markdown here, or drag and drop a .txt or .md file..."
+              placeholder="Paste text or Markdown here, or drag and drop a .txt, .md, or .pdf file..."
               rows={11}
               spellCheck={false}
               className="w-full min-h-[260px] sm:min-h-[300px] px-5 py-4 bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-y focus:outline-none"
@@ -264,7 +554,7 @@ export function InputView({
             {isDragging && (
               <div className="pointer-events-none absolute inset-0 rounded-2xl bg-[var(--bg-surface)]/90 flex flex-col items-center justify-center gap-2 text-sm font-medium text-[var(--accent)]">
                 <FileText className="w-6 h-6" aria-hidden="true" />
-                <span>Drop your .txt or .md file to load</span>
+                <span>Drop your .txt, .md, or .pdf file to load</span>
               </div>
             )}
           </div>
@@ -288,16 +578,16 @@ export function InputView({
                 accept={getAcceptAttribute()}
                 onChange={handleFileChange}
                 className="sr-only"
-                aria-label="Upload a .txt or .md file"
+                aria-label="Upload a .txt, .md, or .pdf file"
               />
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={isParsingFile}
+                disabled={isParsingFile || isImportingPdf}
                 className="inline-flex items-center justify-center gap-2 min-h-[48px] px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--bg-surface)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
                 <Upload className="w-4 h-4" aria-hidden="true" />
-                <span>{isParsingFile ? 'Loading file…' : 'Upload .txt / .md'}</span>
+                <span>{isParsingFile ? 'Loading file…' : 'Upload .txt / .md / .pdf'}</span>
               </button>
 
               {wordCount > 0 && (
@@ -314,7 +604,7 @@ export function InputView({
             <button
               type="button"
               onClick={handleStart}
-              disabled={!canStart}
+              disabled={!canStart || isImportingPdf}
               className="inline-flex items-center justify-center gap-2 min-h-[48px] px-6 py-2.5 rounded-xl text-sm font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
             >
               <span>Start Reading</span>
@@ -323,6 +613,22 @@ export function InputView({
           </div>
         </section>
       </main>
+
+      {stagedPdf && (
+        <PdfCropModal
+          isOpen={isCropModalOpen}
+          file={stagedPdf.file}
+          pageCount={stagedPdf.pageCount}
+          autoStripMargins={stagedPdf.autoStripMargins}
+          initialTopCutoff={stagedPdf.topCutoffRatio}
+          initialBottomCutoff={stagedPdf.bottomCutoffRatio}
+          initialPageCutoffs={stagedPdf.pageCutoffs}
+          initialExcludedPages={stagedPdf.excludedPages}
+          initialFigures={stagedPdf.figureRegions}
+          onSave={handleSaveCropResult}
+          onClose={() => setIsCropModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

@@ -1,7 +1,8 @@
+import { inspectPdfMetadata, pdfParser } from './pdfParser';
 import { textParser } from './textParser';
-import type { DocumentParser, ParsedDocument } from './types';
+import type { DocumentParser, ParsedDocument, PdfParseOptions } from './types';
 
-const registeredParsers: DocumentParser[] = [textParser];
+const registeredParsers: DocumentParser<any>[] = [textParser, pdfParser];
 
 function getFileExtension(filename: string): string {
   const lastDot = filename.lastIndexOf('.');
@@ -9,6 +10,10 @@ function getFileExtension(filename: string): string {
     return '';
   }
   return filename.slice(lastDot).toLowerCase();
+}
+
+export function isPdfFile(file: File): boolean {
+  return getFileExtension(file.name) === '.pdf' || file.type === 'application/pdf';
 }
 
 export function getSupportedExtensions(): string[] {
@@ -19,7 +24,10 @@ export function getAcceptAttribute(): string {
   return getSupportedExtensions().join(',');
 }
 
-export async function parseUploadedFile(file: File): Promise<ParsedDocument> {
+export async function parseUploadedFile(
+  file: File,
+  options?: PdfParseOptions
+): Promise<ParsedDocument> {
   const extension = getFileExtension(file.name);
   const parser = registeredParsers.find((candidate) =>
     candidate.extensions.some((ext) => ext.toLowerCase() === extension)
@@ -33,12 +41,21 @@ export async function parseUploadedFile(file: File): Promise<ParsedDocument> {
     );
   }
 
-  const parsed = await parser.parse(file);
+  const parsed = await parser.parse(file, options);
   if (!parsed.content.trim()) {
-    throw new Error(`"${file.name}" appears to be empty. Please choose a file with readable text.`);
+    throw new Error(
+      `"${file.name}" did not contain extractable text. Try adjusting the page crop margins or choosing a text-based document.`
+    );
   }
 
   return parsed;
 }
 
-export type { DocumentParser, ParsedDocument } from './types';
+export { inspectPdfMetadata };
+export type {
+  DocumentParser,
+  NormalizedBox,
+  ParsedDocument,
+  PdfFigureRegion,
+  PdfParseOptions,
+} from './types';

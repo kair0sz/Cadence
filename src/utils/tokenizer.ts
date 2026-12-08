@@ -1,4 +1,9 @@
-import type { DocumentFormat, WordToken } from '../types/reader';
+import type {
+  DocumentFigure,
+  DocumentFormat,
+  TokenizedDocument,
+  WordToken,
+} from '../types/reader';
 
 const ABBREVIATIONS = new Set([
   'mr.',
@@ -12,6 +17,11 @@ const ABBREVIATIONS = new Set([
   'i.e.',
   'etc.',
   'vs.',
+  'fig.',
+  'figs.',
+  'supp.',
+  'eq.',
+  'eqs.',
 ]);
 
 interface StyledText {
@@ -26,8 +36,382 @@ interface TextSpan {
   end: number;
 }
 
+interface FigureLookupIndex {
+  exactMap: Map<string, string[]>;
+  baseMap: Map<string, string[]>;
+  fallbackMap: Map<string, string[]>;
+  hasFigures: boolean;
+}
+
+interface FigureCalloutSpan {
+  start: number;
+  end: number;
+  figureIds: string[];
+}
+
+export interface TokenizeDocumentResult extends TokenizedDocument {
+  figures: Record<string, DocumentFigure>;
+}
+
 const FENCE_RE = /^\s*(?:`{3,}|~{3,})/;
 const HR_RE = /^\s*(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$/;
+const MD_IMAGE_RE = /!\[([^\]]*)\]\(([^)]+)\)/g;
+const ALT_FIGURE_PREFIX_RE =
+  /^((?:(?:supplementary|supp\.?|extended\s+data)\s+)?fig(?:ure)?\.?\s+[Ss]?\d+(?:\.\d+)?(?:\s*\(?[a-zA-Z]\)?)?)\s*(?:[:.\-–—]\s*(.*))?$/i;
+const FIGURE_CALLOUT_PREFILTER_RE = /\bfig/i;
+const FIGURE_CALLOUT_RE =
+  /\b(?:(?:supplementary|supp\.?|extended\s+data)\s+)?fig(?:ure)?s?\.?\s+[Ss]?\d+(?:\.\d+)?(?:\s*\([a-zA-Z]\)|[a-zA-Z]\b)?(?:\s*[-–—]\s*(?:\([a-zA-Z]\)|[a-zA-Z]\b))?(?:\s*(?:[-–—]|,|&|\band\b)\s*[Ss]?\d+(?:\.\d+)?(?:\s*\([a-zA-Z]\)|[a-zA-Z]\b)?(?:\s*[-–—]\s*(?:\([a-zA-Z]\)|[a-zA-Z]\b))?)*/gi;
+
+function isSafeImageUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('https://') ||
+    lower.startsWith('http://') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('/') ||
+    lower.startsWith('./') ||
+    lower.startsWith('../')
+  ) {
+    return true;
+  }
+  return /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);/i.test(lower);
+}
+
+function parseMarkdownImageTarget(rawTarget: string): { url: string; title: string } | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let url = '';
+  let rest = '';
+
+  if (trimmed.startsWith('<')) {
+    const closeAngle = trimmed.indexOf('>');
+    if (closeAngle <= 1) {
+      return null;
+    }
+    url = trimmed.slice(1, closeAngle).trim();
+    rest = trimmed.slice(closeAngle + 1).trim();
+  } else {
+    const spaceMatch = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    if (!spaceMatch) {
+      return null;
+    }
+    url = spaceMatch[1].trim();
+    rest = (spaceMatch[2] ?? '').trim();
+  }
+
+  if (!isSafeImageUrl(url)) {
+    return null;
+  }
+
+  let title = '';
+  if (
+    (rest.startsWith('"') && rest.endsWith('"') && rest.length >= 2) ||
+    (rest.startsWith("'") && rest.endsWith("'") && rest.length >= 2)
+  ) {
+    title = rest.slice(1, -1).trim();
+  }
+
+  return { url, title };
+}
+
+function appendUniqueIds(target: string[], additions: readonly string[]): void {
+  for (const id of additions) {
+    if (!target.includes(id)) {
+      target.push(id);
+    }
+  }
+}
+
+function addMapEntry(map: Map<string, string[]>, key: string, figureId: string): void {
+  if (!key) {
+    return;
+  }
+  const existing = map.get(key);
+  if (existing) {
+    if (!existing.includes(figureId)) {
+      existing.push(figureId);
+    }
+  } else {
+    map.set(key, [figureId]);
+  }
+}
+
+function normalizeFallbackLabel(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\bfigures?\b/g, 'fig')
+    .replace(/\bfigs?\b/g, 'fig')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function normalizeFigureLabelKeys(rawLabel: string): {
+  exactKey: string | null;
+  baseKey: string | null;
+  fallbackKey: string;
+} {
+  const cleaned = rawLabel.trim().replace(/[.,;:)\]]+$/, '');
+  const fallbackKey = normalizeFallbackLabel(cleaned);
+
+  const match = cleaned.match(
+    /^(?:(supplementary|supp\.?|extended\s+data)\s+)?fig(?:ure)?s?\.?\s*([Ss]?)(\d+(?:\.\d+)?)(?:\s*\(?([a-zA-Z])\)?)?$/i
+  );
+  if (!match) {
+    return { exactKey: null, baseKey: null, fallbackKey };
+  }
+
+  const qualifierRaw = (match[1] ?? '').toLowerCase();
+  const sPrefix = match[2] ? 's' : '';
+  const numberPart = match[3];
+  const subPanel = (match[4] ?? '').toLowerCase();
+
+  let namespace = sPrefix;
+  if (qualifierRaw.startsWith('supp')) {
+    namespace = 's';
+  } else if (qualifierRaw.startsWith('extended')) {
+    namespace = 'ed';
+  }
+
+  const baseKey = `fig:${namespace}${numberPart}`;
+  const exactKey = subPanel ? `${baseKey}${subPanel}` : baseKey;
+
+  return { exactKey, baseKey, fallbackKey };
+}
+
+function buildFigureLookupIndex(figures: Record<string, DocumentFigure>): FigureLookupIndex {
+  const exactMap = new Map<string, string[]>();
+  const baseMap = new Map<string, string[]>();
+  const fallbackMap = new Map<string, string[]>();
+  let count = 0;
+
+  for (const figure of Object.values(figures)) {
+    if (!figure || !figure.id) {
+      continue;
+    }
+    count += 1;
+    const { exactKey, baseKey, fallbackKey } = normalizeFigureLabelKeys(figure.label);
+    if (exactKey) {
+      addMapEntry(exactMap, exactKey, figure.id);
+    }
+    if (baseKey) {
+      addMapEntry(baseMap, baseKey, figure.id);
+    }
+    if (fallbackKey) {
+      addMapEntry(fallbackMap, fallbackKey, figure.id);
+    }
+  }
+
+  return {
+    exactMap,
+    baseMap,
+    fallbackMap,
+    hasFigures: count > 0,
+  };
+}
+
+function expandCalloutReferenceKeys(
+  calloutText: string
+): Array<{ exactKey: string; baseKey: string }> {
+  const headerMatch = calloutText.match(
+    /^(?:(supplementary|supp\.?|extended\s+data)\s+)?fig(?:ure)?s?\.?\s+([\s\S]+)$/i
+  );
+  if (!headerMatch) {
+    return [];
+  }
+
+  const qualifierRaw = (headerMatch[1] ?? '').toLowerCase();
+  const body = headerMatch[2].trim();
+
+  let defaultNamespace = '';
+  if (qualifierRaw.startsWith('supp')) {
+    defaultNamespace = 's';
+  } else if (qualifierRaw.startsWith('extended')) {
+    defaultNamespace = 'ed';
+  }
+
+  const results: Array<{ exactKey: string; baseKey: string }> = [];
+  const parts = body.split(/\s*(?:,|&|\band\b)\s*/i).filter(Boolean);
+
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+
+    // Numeric range: e.g., `1-2`, `1–3`, `S1–S3`
+    const rangeMatch = part.match(/^([Ss]?)(\d+)\s*[-–—]\s*([Ss]?)(\d+)$/);
+    if (rangeMatch) {
+      const ns = rangeMatch[1] || rangeMatch[3] ? 's' : defaultNamespace;
+      const startNum = Number.parseInt(rangeMatch[2], 10);
+      const endNum = Number.parseInt(rangeMatch[4], 10);
+      if (Number.isFinite(startNum) && Number.isFinite(endNum) && endNum >= startNum) {
+        const cappedEnd = Math.min(endNum, startNum + 11);
+        for (let num = startNum; num <= cappedEnd; num += 1) {
+          const key = `fig:${ns}${num}`;
+          results.push({ exactKey: key, baseKey: key });
+        }
+        continue;
+      }
+    }
+
+    // Single figure with optional sub-panel or sub-panel range: e.g., `2a`, `2(b)`, `2a–c`, `S1`, `1.2`
+    const singleMatch = part.match(
+      /^([Ss]?)(\d+(?:\.\d+)?)(?:\s*\(?([a-zA-Z])\)?(?:\s*[-–—]\s*\(?([a-zA-Z])\)?)?)?$/
+    );
+    if (singleMatch) {
+      const ns = singleMatch[1] ? 's' : defaultNamespace;
+      const numStr = singleMatch[2];
+      const panelStart = singleMatch[3]?.toLowerCase();
+      const panelEnd = singleMatch[4]?.toLowerCase();
+      const baseKey = `fig:${ns}${numStr}`;
+
+      if (panelStart && panelEnd && panelEnd.charCodeAt(0) >= panelStart.charCodeAt(0)) {
+        const startCode = panelStart.charCodeAt(0);
+        const cappedEndCode = Math.min(panelEnd.charCodeAt(0), startCode + 7);
+        for (let code = startCode; code <= cappedEndCode; code += 1) {
+          results.push({
+            exactKey: `${baseKey}${String.fromCharCode(code)}`,
+            baseKey,
+          });
+        }
+      } else if (panelStart) {
+        results.push({ exactKey: `${baseKey}${panelStart}`, baseKey });
+      } else {
+        results.push({ exactKey: baseKey, baseKey });
+      }
+    }
+  }
+
+  return results;
+}
+
+function resolveCalloutFigureIds(calloutText: string, index: FigureLookupIndex): string[] {
+  const matchedIds: string[] = [];
+  const refKeys = expandCalloutReferenceKeys(calloutText);
+
+  for (const { exactKey, baseKey } of refKeys) {
+    const exactHits = index.exactMap.get(exactKey);
+    if (exactHits && exactHits.length > 0) {
+      appendUniqueIds(matchedIds, exactHits);
+      continue;
+    }
+
+    const baseExactHits = index.exactMap.get(baseKey);
+    if (baseExactHits && baseExactHits.length > 0) {
+      appendUniqueIds(matchedIds, baseExactHits);
+      continue;
+    }
+
+    const baseFallbackHits = index.baseMap.get(baseKey);
+    if (baseFallbackHits && baseFallbackHits.length > 0) {
+      appendUniqueIds(matchedIds, baseFallbackHits);
+    }
+  }
+
+  if (matchedIds.length === 0) {
+    const fallbackKey = normalizeFallbackLabel(calloutText);
+    const fallbackHits = index.fallbackMap.get(fallbackKey);
+    if (fallbackHits && fallbackHits.length > 0) {
+      appendUniqueIds(matchedIds, fallbackHits);
+    }
+  }
+
+  return matchedIds;
+}
+
+function findFigureCalloutSpans(
+  plainText: string,
+  index: FigureLookupIndex
+): FigureCalloutSpan[] {
+  if (!index.hasFigures || !FIGURE_CALLOUT_PREFILTER_RE.test(plainText)) {
+    return [];
+  }
+
+  const spans: FigureCalloutSpan[] = [];
+  FIGURE_CALLOUT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = FIGURE_CALLOUT_RE.exec(plainText)) !== null) {
+    const figureIds = resolveCalloutFigureIds(match[0], index);
+    if (figureIds.length > 0) {
+      spans.push({
+        start: match.index,
+        end: match.index + match[0].length,
+        figureIds,
+      });
+    }
+  }
+
+  return spans;
+}
+
+function extractMarkdownImagesByLine(
+  rawLines: string[],
+  mergedFigures: Record<string, DocumentFigure>
+): Map<number, string[]> {
+  const lineFigureMap = new Map<number, string[]>();
+  let inFencedCodeBlock = false;
+  let mdImageCount = 0;
+
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx += 1) {
+    const rawLine = rawLines[lineIdx];
+    if (FENCE_RE.test(rawLine)) {
+      inFencedCodeBlock = !inFencedCodeBlock;
+      continue;
+    }
+    if (inFencedCodeBlock || !rawLine.includes('![')) {
+      continue;
+    }
+
+    MD_IMAGE_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = MD_IMAGE_RE.exec(rawLine)) !== null) {
+      const altText = match[1].trim();
+      const target = parseMarkdownImageTarget(match[2]);
+      if (!target) {
+        continue;
+      }
+
+      mdImageCount += 1;
+      const figId = `md-fig-${mdImageCount}`;
+      let label = `Figure ${mdImageCount}`;
+      let caption = altText || target.title;
+
+      const altPrefixMatch = altText.match(ALT_FIGURE_PREFIX_RE);
+      if (altPrefixMatch) {
+        label = altPrefixMatch[1].trim();
+        caption = (altPrefixMatch[2]?.trim() || target.title || '').trim();
+      }
+
+      mergedFigures[figId] = {
+        id: figId,
+        label,
+        caption,
+        imageDataUrlOrBlob: target.url,
+      };
+
+      const existing = lineFigureMap.get(lineIdx);
+      if (existing) {
+        existing.push(figId);
+      } else {
+        lineFigureMap.set(lineIdx, [figId]);
+      }
+    }
+  }
+
+  return lineFigureMap;
+}
+
+function createSentenceSegmenter(): Intl.Segmenter | null {
+  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+    return new Intl.Segmenter('en', { granularity: 'sentence' });
+  }
+  return null;
+}
 
 function stripLineMarkdownStructure(line: string): string {
   let result = line;
@@ -86,25 +470,11 @@ function findClosingDelimiter(
   return -1;
 }
 
-function parseInlineMarkdown(
-  input: string,
-  forceCode: boolean,
-  parseMarkdown: boolean
-): StyledText {
+function parseInlineMarkdown(input: string): StyledText {
   const chars: string[] = [];
   const bold: boolean[] = [];
   const italic: boolean[] = [];
   const code: boolean[] = [];
-
-  if (!parseMarkdown || forceCode) {
-    for (let i = 0; i < input.length; i += 1) {
-      chars.push(input[i]);
-      bold.push(false);
-      italic.push(false);
-      code.push(forceCode);
-    }
-    return { text: chars.join(''), bold, italic, code };
-  }
 
   const pushStyled = (text: string, isBold: boolean, isItalic: boolean, isCode: boolean) => {
     for (let i = 0; i < text.length; i += 1) {
@@ -219,11 +589,10 @@ function endsWithAbbreviation(sentenceText: string): boolean {
   return ABBREVIATIONS.has(candidate);
 }
 
-function segmentSentences(paragraphText: string): TextSpan[] {
+function segmentSentences(paragraphText: string, segmenter: Intl.Segmenter | null): TextSpan[] {
   const rawSpans: TextSpan[] = [];
 
-  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
-    const segmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
+  if (segmenter) {
     for (const part of segmenter.segment(paragraphText)) {
       const start = part.index;
       const end = part.index + part.segment.length;
@@ -246,7 +615,7 @@ function segmentSentences(paragraphText: string): TextSpan[] {
     return rawSpans;
   }
 
-  // Post-pass stitcher for abbreviations (e.g., Mr., Dr., e.g., i.e., etc., vs.)
+  // Post-pass stitcher for abbreviations (e.g., Mr., Dr., e.g., i.e., etc., vs., Fig., Figs.)
   const stitched: TextSpan[] = [];
   for (const span of rawSpans) {
     const previous = stitched[stitched.length - 1];
@@ -287,17 +656,53 @@ function hasMajorityFlag(flags: boolean[], start: number, end: number, text: str
   return totalActive * 2 >= end - start;
 }
 
-export function tokenizeDocument(content: string, format: DocumentFormat = 'markdown'): WordToken[] {
+export function tokenizeDocument(
+  content: string,
+  format: DocumentFormat = 'markdown',
+  existingFigures?: Record<string, DocumentFigure>
+): TokenizeDocumentResult {
   const normalized = content.replace(/\r\n?/g, '\n');
   const rawLines = normalized.split('\n');
   const parseMarkdown = format === 'markdown';
+  const segmenter = createSentenceSegmenter();
+
+  const mergedFigures: Record<string, DocumentFigure> = existingFigures
+    ? { ...existingFigures }
+    : {};
+
+  // Pre-extract Markdown `![alt](src)` figures so forward & backward `Fig. N` callouts match
+  const lineMarkdownFigureMap =
+    parseMarkdown && normalized.includes('![')
+      ? extractMarkdownImagesByLine(rawLines, mergedFigures)
+      : null;
+
+  const figureIndex = buildFigureLookupIndex(mergedFigures);
 
   const tokens: WordToken[] = [];
+  const sentenceStarts: number[] = [];
+  const paragraphStarts: number[] = [];
+  const paragraphFigureIds: Record<number, string[]> = {};
+  const pendingLeadingFigureIds: string[] = [];
+
+  const attachParagraphFigures = (targetParagraphIdx: number, figureIds: readonly string[]) => {
+    if (figureIds.length === 0) {
+      return;
+    }
+    const existing = paragraphFigureIds[targetParagraphIdx];
+    if (existing) {
+      appendUniqueIds(existing, figureIds);
+    } else {
+      paragraphFigureIds[targetParagraphIdx] = [...figureIds];
+    }
+  };
+
   let paragraphIndex = 0;
   let sentenceIndex = 0;
   let inFencedCodeBlock = false;
 
-  for (const rawLine of rawLines) {
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx += 1) {
+    const rawLine = rawLines[lineIdx];
+
     if (parseMarkdown && FENCE_RE.test(rawLine)) {
       inFencedCodeBlock = !inFencedCodeBlock;
       continue;
@@ -307,25 +712,58 @@ export function tokenizeDocument(content: string, format: DocumentFormat = 'mark
       continue;
     }
 
+    const lineInlineFigureIds = lineMarkdownFigureMap?.get(lineIdx) ?? null;
+
     const cleanedLine =
       parseMarkdown && !inFencedCodeBlock ? stripLineMarkdownStructure(rawLine) : rawLine;
 
     if (!cleanedLine.trim()) {
+      // Standalone image with empty alt text (`![](url)`): attach to preceding or next paragraph
+      if (lineInlineFigureIds && lineInlineFigureIds.length > 0) {
+        if (paragraphIndex > 0) {
+          attachParagraphFigures(paragraphIndex - 1, lineInlineFigureIds);
+        } else {
+          appendUniqueIds(pendingLeadingFigureIds, lineInlineFigureIds);
+        }
+      }
       continue;
     }
 
-    const styled = parseInlineMarkdown(cleanedLine, inFencedCodeBlock, parseMarkdown);
-    if (!styled.text.trim()) {
+    const useFastPath = !parseMarkdown || inFencedCodeBlock;
+    const styled = useFastPath ? null : parseInlineMarkdown(cleanedLine);
+    const plainText = styled ? styled.text : cleanedLine;
+
+    if (!plainText.trim()) {
+      if (lineInlineFigureIds && lineInlineFigureIds.length > 0) {
+        if (paragraphIndex > 0) {
+          attachParagraphFigures(paragraphIndex - 1, lineInlineFigureIds);
+        } else {
+          appendUniqueIds(pendingLeadingFigureIds, lineInlineFigureIds);
+        }
+      }
       continue;
     }
 
-    const sentenceSpans = segmentSentences(styled.text);
-    let emittedInParagraph = false;
+    const calloutSpans = findFigureCalloutSpans(plainText, figureIndex);
+    const sentenceSpans = segmentSentences(plainText, segmenter);
+    let paragraphStartRecorded = false;
+    const paragraphLinkedIds: string[] = [];
 
-    for (const span of sentenceSpans) {
-      const sentenceSlice = styled.text.slice(span.start, span.end);
+    if (pendingLeadingFigureIds.length > 0) {
+      appendUniqueIds(paragraphLinkedIds, pendingLeadingFigureIds);
+      pendingLeadingFigureIds.length = 0;
+    }
+    if (lineInlineFigureIds && lineInlineFigureIds.length > 0) {
+      appendUniqueIds(paragraphLinkedIds, lineInlineFigureIds);
+    }
+
+    let calloutCursor = 0;
+
+    for (let spanIdx = 0; spanIdx < sentenceSpans.length; spanIdx += 1) {
+      const span = sentenceSpans[spanIdx];
+      const sentenceSlice = plainText.slice(span.start, span.end);
       const wordRegex = /\S+/g;
-      const sentenceTokens: WordToken[] = [];
+      const sentenceFirstTokenIndex = tokens.length;
       let match: RegExpExecArray | null;
 
       while ((match = wordRegex.exec(sentenceSlice)) !== null) {
@@ -333,30 +771,77 @@ export function tokenizeDocument(content: string, format: DocumentFormat = 'mark
         const absStart = span.start + match.index;
         const absEnd = absStart + wordText.length;
 
-        sentenceTokens.push({
-          index: tokens.length + sentenceTokens.length,
+        if (!paragraphStartRecorded) {
+          paragraphStarts.push(tokens.length);
+          paragraphStartRecorded = true;
+        }
+
+        let tokenFigureIds: string[] | undefined;
+        if (calloutSpans.length > 0) {
+          while (
+            calloutCursor < calloutSpans.length &&
+            calloutSpans[calloutCursor].end <= absStart
+          ) {
+            calloutCursor += 1;
+          }
+          for (
+            let cIdx = calloutCursor;
+            cIdx < calloutSpans.length && calloutSpans[cIdx].start < absEnd;
+            cIdx += 1
+          ) {
+            const callout = calloutSpans[cIdx];
+            if (callout.end > absStart) {
+              if (!tokenFigureIds) {
+                tokenFigureIds = [];
+              }
+              appendUniqueIds(tokenFigureIds, callout.figureIds);
+              appendUniqueIds(paragraphLinkedIds, callout.figureIds);
+            }
+          }
+        }
+
+        const token: WordToken = {
+          index: tokens.length,
           text: wordText,
           sentenceIndex,
           paragraphIndex,
-          isBold: hasMajorityFlag(styled.bold, absStart, absEnd, styled.text),
-          isItalic: hasMajorityFlag(styled.italic, absStart, absEnd, styled.text),
-          isCode: hasMajorityFlag(styled.code, absStart, absEnd, styled.text),
+          isBold: styled ? hasMajorityFlag(styled.bold, absStart, absEnd, plainText) : false,
+          isItalic: styled ? hasMajorityFlag(styled.italic, absStart, absEnd, plainText) : false,
+          isCode: inFencedCodeBlock
+            ? true
+            : styled
+              ? hasMajorityFlag(styled.code, absStart, absEnd, plainText)
+              : false,
           endsSentence: false,
-        });
+        };
+
+        if (tokenFigureIds && tokenFigureIds.length > 0) {
+          token.figureIds = tokenFigureIds;
+        }
+
+        tokens.push(token);
       }
 
-      if (sentenceTokens.length > 0) {
-        sentenceTokens[sentenceTokens.length - 1].endsSentence = true;
-        tokens.push(...sentenceTokens);
+      if (tokens.length > sentenceFirstTokenIndex) {
+        sentenceStarts.push(sentenceFirstTokenIndex);
+        tokens[tokens.length - 1].endsSentence = true;
         sentenceIndex += 1;
-        emittedInParagraph = true;
       }
     }
 
-    if (emittedInParagraph) {
+    if (paragraphStartRecorded) {
+      if (paragraphLinkedIds.length > 0) {
+        attachParagraphFigures(paragraphIndex, paragraphLinkedIds);
+      }
       paragraphIndex += 1;
     }
   }
 
-  return tokens;
+  return {
+    tokens,
+    sentenceStarts,
+    paragraphStarts,
+    paragraphFigureIds,
+    figures: mergedFigures,
+  };
 }
